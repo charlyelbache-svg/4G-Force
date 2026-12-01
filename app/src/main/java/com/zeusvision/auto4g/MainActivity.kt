@@ -69,7 +69,7 @@ class MainActivity : Activity() {
         } else if (LocalDaemonClient.hasConfig(this)) {
             // Keep an Android-managed foreground service alive even if the daemon
             // needs recovery; it will monitor the local endpoint and report its state.
-            try { TimerGuardService.keepAlive(this) } catch (_: Exception) { }
+            requestDaemonKeepAliveBestEffort()
         }
 
         when {
@@ -236,7 +236,7 @@ class MainActivity : Activity() {
                 } catch (e: Exception) {
                     LocalDaemonClient.cancelRestore(applicationContext)
                     // Keep the already-started daemon controller alive after a failed attempt.
-                    TimerGuardService.keepAlive(applicationContext)
+                    requestDaemonKeepAliveBestEffort()
                     NetworkController.restore(shell, originals)
                     SessionStore.clear(this)
                     AlarmScheduler.cancel(this)
@@ -275,7 +275,7 @@ class MainActivity : Activity() {
                 LocalDaemonClient.cancelRestore(applicationContext)
                 SessionStore.clear(this)
                 AlarmScheduler.cancel(this)
-                TimerGuardService.keepAlive(applicationContext)
+                requestDaemonKeepAliveBestEffort()
                 "Red restaurada. Se recuperó la configuración anterior. El servicio local permanece preparado."
             },
             onComplete = { success, message ->
@@ -323,7 +323,7 @@ class MainActivity : Activity() {
                     }
                 }
                 // Ensure the app-side foreground controller remains present after the first command.
-                TimerGuardService.keepAlive(applicationContext)
+                requestDaemonKeepAliveBestEffort()
                 work(LocalDaemonClient.shell(applicationContext))
             } catch (e: Exception) {
                 "ERROR: ${e.message ?: "Error al ejecutar la operación privilegiada."}"
@@ -434,7 +434,7 @@ class MainActivity : Activity() {
                 }
                 try {
                     AdbRuntime.startLocalDaemon(applicationContext)
-                    TimerGuardService.keepAlive(applicationContext)
+                    requestDaemonKeepAliveBestEffort()
                     "Emparejamiento correcto y servicio privilegiado iniciado. Ya puedes desconectar el Wi-Fi."
                 } finally {
                     AdbRuntime.disconnect(applicationContext)
@@ -469,7 +469,7 @@ class MainActivity : Activity() {
                 }
                 try {
                     AdbRuntime.startLocalDaemon(applicationContext)
-                    TimerGuardService.keepAlive(applicationContext)
+                    requestDaemonKeepAliveBestEffort()
                     "Servicio privilegiado iniciado. Ya puedes desconectar el Wi-Fi."
                 } finally {
                     AdbRuntime.disconnect(applicationContext)
@@ -483,6 +483,18 @@ class MainActivity : Activity() {
                 setStatus(message)
                 Toast.makeText(this, message, Toast.LENGTH_LONG).show()
             }
+        }
+    }
+
+    /**
+     * The foreground watchdog is supplementary. Android may reject a foreground-service
+     * start on some lifecycle states; that must never abort ADB pairing or LTE operations.
+     */
+    private fun requestDaemonKeepAliveBestEffort() {
+        try {
+            TimerGuardService.keepAlive(applicationContext)
+        } catch (_: Exception) {
+            // Do not let a watchdog-start failure break pairing, LTE activation, or restoration.
         }
     }
 

@@ -13,8 +13,8 @@ android {
         applicationId = "com.zeusvision.auto4g"
         minSdk = 26
         targetSdk = 36
-        versionCode = 7
-        versionName = "1.3.1-daemon-keepalive"
+        versionCode = 8
+        versionName = "1.3.2-safe-watchdog"
     }
 
     buildFeatures {

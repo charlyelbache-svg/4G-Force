@@ -50,13 +50,15 @@ class AutoRestoreReceiver : BroadcastReceiver() {
                     LocalDaemonClient.cancelRestore(appContext)
                     SessionStore.clear(appContext)
                     AlarmScheduler.cancel(appContext)
-                    TimerGuardService.stop(appContext)
+                    TimerGuardService.keepAlive(appContext)
                     AppNotifications.show(
                         appContext,
                         "Red restaurada",
                         "Terminó el temporizador. Se recuperó la configuración de red anterior."
                     )
                 } else {
+                    // Keep the watchdog alive so it can retry without depending on Wi-Fi.
+                    try { TimerGuardService.start(appContext) } catch (_: Exception) { }
                     AppNotifications.show(
                         appContext,
                         "No se pudo restaurar la red",

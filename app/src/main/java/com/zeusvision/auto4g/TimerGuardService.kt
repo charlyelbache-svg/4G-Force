@@ -14,50 +14,54 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import java.util.concurrent.Executors
 
-/** Keeps the user's active restoration session visible and retries at expiry without Wi-Fi. */
+/**
+ * Keeps the app process in foreground-service state while the local shell daemon
+ * is configured. This reduces the chance that Samsung/Android idles the app-side
+ * controller after a timer has completed. It cannot resurrect the shell daemon
+ * after a device reboot or if Android kills that separate shell process.
+ */
 class TimerGuardService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
     @Volatile private var restoring = false
+    @Volatile private var checkingDaemon = false
     @Volatile private var nextRetryAt = 0L
     private var lastNotificationAt = 0L
+    private var lastDaemonCheckAt = 0L
 
     private val ticker = object : Runnable {
         override fun run() {
-            if (!SessionStore.isActive(this@TimerGuardService)) {
-                stopSelfSafely()
-                return
+            if (SessionStore.isActive(this@TimerGuardService)) {
+                runSessionWatchdog()
+            } else {
+                runIdleDaemonWatchdog()
             }
-
-            val endAt = SessionStore.endAt(this@TimerGuardService)
-            val remaining = endAt - System.currentTimeMillis()
-            val now = System.currentTimeMillis()
-            if (remaining <= 0L) {
-                if (!restoring && now >= nextRetryAt) attemptRestore()
-                if (now - lastNotificationAt >= 30_000L) {
-                    updateForegroundNotification("El tiempo terminó. Restaurando la red…")
-                }
-            } else if (now - lastNotificationAt >= 30_000L) {
-                updateForegroundNotification("Restauración automática en ${formatRemaining(remaining)}")
-            }
-            handler.postDelayed(this, 1_000L)
         }
     }
 
     override fun onCreate() {
         super.onCreate()
         createChannel()
-        startForeground(NOTIFICATION_ID, buildNotification("Preparando temporizador…"))
+        startForeground(NOTIFICATION_ID, buildNotification("Manteniendo disponible el servicio local…"))
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (!SessionStore.isActive(this)) {
+        // A null intent is expected when Android recreates a START_STICKY service.
+        if (!SessionStore.isActive(this) && !LocalDaemonClient.hasConfig(this)) {
             stopSelfSafely()
             return START_NOT_STICKY
         }
-        updateForegroundNotification("Restauración automática en ${formatRemaining(SessionStore.endAt(this) - System.currentTimeMillis())}")
+
         handler.removeCallbacks(ticker)
-        handler.post(ticker)
+        if (SessionStore.isActive(this)) {
+            updateForegroundNotification(
+                "Restauración automática en ${formatRemaining(SessionStore.endAt(this) - System.currentTimeMillis())}"
+            )
+            handler.post(ticker)
+        } else {
+            updateForegroundNotification("Servicio local en espera. Wi-Fi no necesario mientras siga activo.")
+            handler.post(ticker)
+        }
         return START_STICKY
     }
 
@@ -67,6 +71,52 @@ class TimerGuardService : Service() {
         handler.removeCallbacksAndMessages(null)
         worker.shutdownNow()
         super.onDestroy()
+    }
+
+    private fun runSessionWatchdog() {
+        val endAt = SessionStore.endAt(this@TimerGuardService)
+        val remaining = endAt - System.currentTimeMillis()
+        val now = System.currentTimeMillis()
+        if (remaining <= 0L) {
+            if (!restoring && now >= nextRetryAt) attemptRestore()
+            if (now - lastNotificationAt >= 30_000L) {
+                updateForegroundNotification("El tiempo terminó. Restaurando la red…")
+            }
+        } else if (now - lastNotificationAt >= 30_000L) {
+            updateForegroundNotification("Restauración automática en ${formatRemaining(remaining)}")
+        }
+        handler.postDelayed(ticker, 1_000L)
+    }
+
+    /** Keep a visible foreground service alive even between timed LTE sessions. */
+    private fun runIdleDaemonWatchdog() {
+        if (!LocalDaemonClient.hasConfig(this)) {
+            stopSelfSafely()
+            return
+        }
+
+        val now = System.currentTimeMillis()
+        if (!checkingDaemon && now - lastDaemonCheckAt >= DAEMON_CHECK_INTERVAL_MS) {
+            checkingDaemon = true
+            lastDaemonCheckAt = now
+            worker.execute {
+                val ready = try { LocalDaemonClient.isReady(applicationContext) } catch (_: Exception) { false }
+                handler.post {
+                    checkingDaemon = false
+                    updateForegroundNotification(
+                        if (ready) {
+                            "Servicio local activo. Puedes usar LTE sin Wi-Fi."
+                        } else {
+                            "El servicio privilegiado no responde. Si el teléfono se reinició o Android lo detuvo, habrá que iniciarlo de nuevo."
+                        }
+                    )
+                    handler.removeCallbacks(ticker)
+                    handler.postDelayed(ticker, DAEMON_CHECK_INTERVAL_MS)
+                }
+            }
+        } else {
+            handler.postDelayed(ticker, 5_000L)
+        }
     }
 
     private fun attemptRestore() {
@@ -96,9 +146,14 @@ class TimerGuardService : Service() {
                 AppNotifications.show(
                     applicationContext,
                     "Red restaurada",
-                    "Terminó el temporizador. Se recuperó la configuración de red anterior."
+                    "Terminó el temporizador. Se recuperó la configuración de red anterior. El servicio local permanece preparado."
                 )
-                handler.post { stopSelfSafely() }
+                handler.post {
+                    restoring = false
+                    updateForegroundNotification("Red original restaurada. Servicio local en espera; Wi-Fi no necesario.")
+                    handler.removeCallbacks(ticker)
+                    handler.post(ticker)
+                }
             } else {
                 nextRetryAt = System.currentTimeMillis() + RETRY_INTERVAL_MS
                 AppNotifications.show(
@@ -107,9 +162,11 @@ class TimerGuardService : Service() {
                     "$detail 4G AUTO OFF seguirá intentando mientras el servicio local permanezca activo.",
                     FAILURE_NOTIFICATION_ID
                 )
-                handler.post { updateForegroundNotification("Restauración pendiente; reintentando…") }
+                handler.post {
+                    restoring = false
+                    updateForegroundNotification("Restauración pendiente; reintentando…")
+                }
             }
-            restoring = false
         }
     }
 
@@ -122,10 +179,10 @@ class TimerGuardService : Service() {
     private fun buildNotification(message: String): Notification =
         NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
-            .setContentTitle("4G AUTO OFF · temporizador activo")
+            .setContentTitle("4G AUTO OFF · servicio local")
             .setContentText(message)
             .setStyle(NotificationCompat.BigTextStyle().bigText(message))
-            .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -135,9 +192,9 @@ class TimerGuardService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "Temporizador activo de 4G AUTO OFF",
+                "Servicio local de 4G AUTO OFF",
                 NotificationManager.IMPORTANCE_LOW
-            ).apply { description = "Mantiene visible y supervisa la restauración automática de la red móvil." }
+            ).apply { description = "Mantiene disponible el servicio local y supervisa las restauraciones programadas." }
             (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(channel)
         }
     }
@@ -161,9 +218,17 @@ class TimerGuardService : Service() {
         private const val NOTIFICATION_ID = 4703
         private const val FAILURE_NOTIFICATION_ID = 4704
         private const val RETRY_INTERVAL_MS = 10_000L
+        private const val DAEMON_CHECK_INTERVAL_MS = 60_000L
+        private const val ACTION_KEEP_ALIVE = "com.zeusvision.auto4g.KEEP_DAEMON_ALIVE"
+        private const val ACTION_TIMER = "com.zeusvision.auto4g.TIMER_ACTIVE"
 
         fun start(context: Context) {
-            val intent = Intent(context, TimerGuardService::class.java)
+            val intent = Intent(context, TimerGuardService::class.java).setAction(ACTION_TIMER)
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun keepAlive(context: Context) {
+            val intent = Intent(context, TimerGuardService::class.java).setAction(ACTION_KEEP_ALIVE)
             ContextCompat.startForegroundService(context, intent)
         }
 

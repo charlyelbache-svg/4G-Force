@@ -58,18 +58,23 @@ class MainActivity : Activity() {
         askNearbyWifiPermissionIfNeeded()
         buildInterface()
         refreshSessionUi()
+        val daemonReadyAtLaunch = LocalDaemonClient.isReady(this)
         if (SessionStore.isActive(this)) {
             try {
-                // Reattach the visible watchdog if Android previously reclaimed the app process.
+                // Reattach the timer watchdog after Android reclaimed the app process.
                 TimerGuardService.start(this)
             } catch (e: Exception) {
                 setStatus("Hay una restauración pendiente, pero Android no permitió iniciar el supervisor: ${e.message ?: "error del servicio"}")
             }
+        } else if (LocalDaemonClient.hasConfig(this)) {
+            // Keep an Android-managed foreground service alive even if the daemon
+            // needs recovery; it will monitor the local endpoint and report its state.
+            try { TimerGuardService.keepAlive(this) } catch (_: Exception) { }
         }
 
         when {
-            LocalDaemonClient.isReady(this) -> setStatus("Servicio privilegiado activo. Ya puedes desconectar el Wi-Fi.")
-            LocalDaemonClient.hasConfig(this) -> setStatus("El servicio local no está activo. Si reiniciaste el teléfono, conecta Wi-Fi temporalmente y pulsa CONFIGURAR / REINICIAR SERVICIO.")
+            daemonReadyAtLaunch -> setStatus("Servicio privilegiado activo. Puedes desconectar el Wi-Fi.")
+            LocalDaemonClient.hasConfig(this) -> setStatus("La autorización ADB sigue guardada, pero el servicio local no responde. Si el teléfono se reinició o Android lo detuvo, tendrás que iniciarlo nuevamente.")
             else -> setStatus("Primera configuración: empareja el teléfono e inicia el servicio local usando Wi-Fi.")
         }
 
@@ -230,7 +235,8 @@ class MainActivity : Activity() {
                     NetworkController.applyLte(shell, originals)
                 } catch (e: Exception) {
                     LocalDaemonClient.cancelRestore(applicationContext)
-                    TimerGuardService.stop(applicationContext)
+                    // Keep the already-started daemon controller alive after a failed attempt.
+                    TimerGuardService.keepAlive(applicationContext)
                     NetworkController.restore(shell, originals)
                     SessionStore.clear(this)
                     AlarmScheduler.cancel(this)
@@ -269,8 +275,8 @@ class MainActivity : Activity() {
                 LocalDaemonClient.cancelRestore(applicationContext)
                 SessionStore.clear(this)
                 AlarmScheduler.cancel(this)
-                TimerGuardService.stop(applicationContext)
-                "Red restaurada. Se recuperó la configuración anterior."
+                TimerGuardService.keepAlive(applicationContext)
+                "Red restaurada. Se recuperó la configuración anterior. El servicio local permanece preparado."
             },
             onComplete = { success, message ->
                 operationRunning = false
@@ -316,6 +322,8 @@ class MainActivity : Activity() {
                         AdbRuntime.disconnect(applicationContext)
                     }
                 }
+                // Ensure the app-side foreground controller remains present after the first command.
+                TimerGuardService.keepAlive(applicationContext)
                 work(LocalDaemonClient.shell(applicationContext))
             } catch (e: Exception) {
                 "ERROR: ${e.message ?: "Error al ejecutar la operación privilegiada."}"
@@ -426,6 +434,7 @@ class MainActivity : Activity() {
                 }
                 try {
                     AdbRuntime.startLocalDaemon(applicationContext)
+                    TimerGuardService.keepAlive(applicationContext)
                     "Emparejamiento correcto y servicio privilegiado iniciado. Ya puedes desconectar el Wi-Fi."
                 } finally {
                     AdbRuntime.disconnect(applicationContext)
@@ -460,6 +469,7 @@ class MainActivity : Activity() {
                 }
                 try {
                     AdbRuntime.startLocalDaemon(applicationContext)
+                    TimerGuardService.keepAlive(applicationContext)
                     "Servicio privilegiado iniciado. Ya puedes desconectar el Wi-Fi."
                 } finally {
                     AdbRuntime.disconnect(applicationContext)

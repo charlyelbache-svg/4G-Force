@@ -1,1 +1,468 @@
+package com.zeusvision.auto4g
 
+import android.Manifest
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.Spinner
+import android.widget.TextView
+import android.widget.Toast
+import androidx.core.app.ActivityCompat
+import rikka.shizuku.Shizuku
+import java.util.Locale
+import java.util.concurrent.Executors
+
+class MainActivity : Activity() {
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val executor = Executors.newSingleThreadExecutor()
+
+    private lateinit var statusText: TextView
+    private lateinit var timerText: TextView
+    private lateinit var activateButton: Button
+    private lateinit var restoreButton: Button
+    private lateinit var durationSpinner: Spinner
+    private var selectedDurationMs = 60L * 60L * 1000L
+    private var pendingPermissionAction: (() -> Unit)? = null
+    private var operationRunning = false
+
+    private val permissionListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
+        if (requestCode == SHIZUKU_REQUEST_CODE) {
+            val action = pendingPermissionAction
+            pendingPermissionAction = null
+            if (grantResult == PackageManager.PERMISSION_GRANTED) {
+                action?.invoke()
+            } else {
+                setStatus("No se concedió el permiso de Shizuku.")
+                Toast.makeText(this, "Autoriza 4G AUTO OFF en Shizuku.", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private val ticker = object : Runnable {
+        override fun run() {
+            refreshSessionUi()
+            mainHandler.postDelayed(this, 1_000L)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.statusBarColor = Color.rgb(8, 17, 31)
+        window.navigationBarColor = Color.rgb(8, 17, 31)
+        Shizuku.addRequestPermissionResultListener(permissionListener)
+        AppNotifications.createChannel(this)
+        askNotificationPermissionIfNeeded()
+        buildInterface()
+        refreshSessionUi()
+
+        // If the timer expired while the app was closed, try restoration when Shizuku is ready.
+        if (SessionStore.isActive(this) && SessionStore.endAt(this) <= System.currentTimeMillis()) {
+            setStatus("El tiempo terminó. Comprueba Shizuku y pulsa RESTAURAR AHORA.")
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        mainHandler.removeCallbacks(ticker)
+        mainHandler.post(ticker)
+        refreshSessionUi()
+    }
+
+    override fun onPause() {
+        mainHandler.removeCallbacks(ticker)
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        Shizuku.removeRequestPermissionResultListener(permissionListener)
+        executor.shutdown()
+        super.onDestroy()
+    }
+
+    private fun buildInterface() {
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(Color.rgb(8, 17, 31))
+            isFillViewport = true
+        }
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(22), dp(28), dp(22), dp(24))
+        }
+
+        val title = text("4G AUTO OFF", 27f, Color.rgb(55, 166, 255), true).apply {
+            letterSpacing = 0.06f
+        }
+        root.addView(title)
+        root.addView(text("CONTROL TEMPORAL DE RED MÓVIL", 11f, Color.rgb(151, 174, 202), true).apply {
+            setPadding(0, dp(4), 0, dp(20))
+        })
+
+        val hero = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(18), dp(24), dp(18), dp(22))
+            background = rounded(Color.rgb(19, 42, 69), dp(22))
+        }
+        hero.addView(text("4G LTE", 32f, Color.WHITE, true))
+        hero.addView(text("MODO DE RED TEMPORAL", 11f, Color.rgb(159, 190, 222), true).apply {
+            setPadding(0, dp(4), 0, dp(18))
+        })
+        timerText = text("01:00:00", 36f, Color.WHITE, true)
+        hero.addView(timerText)
+        hero.addView(text("TIEMPO RESTANTE / SELECCIONADO", 10f, Color.rgb(157, 180, 207), false).apply {
+            setPadding(0, dp(5), 0, 0)
+        })
+        root.addView(hero, marginParams(bottom = 18))
+
+        root.addView(text("DURACIÓN DEL FORZADO", 12f, Color.rgb(201, 217, 235), true))
+        durationSpinner = Spinner(this).apply {
+            adapter = ArrayAdapter(
+                this@MainActivity,
+                android.R.layout.simple_spinner_dropdown_item,
+                listOf("15 minutos", "30 minutos", "1 hora", "2 horas", "4 horas", "Personalizado…")
+            )
+            setSelection(2)
+            background = rounded(Color.rgb(24, 42, 63), dp(12))
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    when (position) {
+                        0 -> selectedDurationMs = 15L * 60_000L
+                        1 -> selectedDurationMs = 30L * 60_000L
+                        2 -> selectedDurationMs = 60L * 60_000L
+                        3 -> selectedDurationMs = 2L * 60L * 60_000L
+                        4 -> selectedDurationMs = 4L * 60L * 60_000L
+                        5 -> askCustomDuration()
+                    }
+                    if (!SessionStore.isActive(this@MainActivity)) {
+                        timerText.text = formatDuration(selectedDurationMs)
+                    }
+                }
+            }
+        }
+        root.addView(durationSpinner, marginParams(top = 8, bottom = 18).apply { height = dp(50) })
+
+        activateButton = button("ACTIVAR 4G", Color.rgb(25, 123, 218), Color.WHITE).apply {
+            setOnClickListener { activateLte() }
+        }
+        root.addView(activateButton, marginParams(bottom = 10).apply { height = dp(56) })
+
+        restoreButton = button("RESTAURAR RED AHORA", Color.rgb(37, 56, 78), Color.WHITE).apply {
+            setOnClickListener { restoreNow() }
+            visibility = View.GONE
+        }
+        root.addView(restoreButton, marginParams(bottom = 14).apply { height = dp(52) })
+
+        val statusPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(15), dp(14), dp(15), dp(14))
+            background = rounded(Color.rgb(16, 30, 48), dp(14))
+        }
+        statusPanel.addView(text("ESTADO", 10f, Color.rgb(117, 169, 217), true))
+        statusText = text("Preparado. Necesita Shizuku para cambiar la red.", 13f, Color.rgb(224, 233, 243), false).apply {
+            setPadding(0, dp(5), 0, 0)
+        }
+        statusPanel.addView(statusText)
+        root.addView(statusPanel, marginParams(bottom = 14))
+
+        val shizukuButton = button("CONFIGURAR / ABRIR SHIZUKU", Color.rgb(28, 43, 61), Color.rgb(185, 212, 239)).apply {
+            setOnClickListener { openShizuku() }
+        }
+        root.addView(shizukuButton, marginParams(bottom = 18).apply { height = dp(48) })
+
+        root.addView(text(
+            "IMPORTANTE: Shizuku funciona sin root, pero requiere activarlo mediante depuración inalámbrica (Android 11 o superior). Después de reiniciar el teléfono normalmente hay que iniciarlo otra vez.",
+            11f, Color.rgb(143, 163, 186), false
+        ).apply { setPadding(0, 0, 0, dp(9)) })
+        root.addView(text(
+            "Aviso: el modo LTE solamente puede impedir llamadas normales si tu operador o tu línea no tienen VoLTE operativo. Comprueba las llamadas antes de depender de este modo.",
+            11f, Color.rgb(241, 184, 113), false
+        ))
+
+        scroll.addView(root)
+        setContentView(scroll)
+    }
+
+    private fun activateLte() {
+        if (operationRunning) return
+        if (SessionStore.isActive(this)) {
+            setStatus("Ya existe una sesión activa. Restaura la red antes de iniciar otra.")
+            refreshSessionUi()
+            return
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+            setStatus("Esta primera versión usa el comando de red disponible principalmente desde Android 12. En versiones anteriores puede no ser compatible.")
+        }
+        ensureShizukuPermission {
+            operationRunning = true
+            setButtonsEnabled(false)
+            setStatus("Leyendo la configuración original de las SIM y activando LTE…")
+            runShellOperation(
+                work = { shell ->
+                    val originals = NetworkController.readOriginalSlots(shell)
+                    val endAt = System.currentTimeMillis() + selectedDurationMs
+                    // Persist the backup and alarm BEFORE touching the modem, so a crash
+                    // during activation still leaves enough information to restore the SIM.
+                    SessionStore.save(this, originals, endAt)
+                    try {
+                        AlarmScheduler.schedule(this, endAt)
+                        NetworkController.applyLte(shell, originals)
+                    } catch (e: Exception) {
+                        NetworkController.restore(shell, originals)
+                        SessionStore.clear(this)
+                        AlarmScheduler.cancel(this)
+                        throw e
+                    }
+                    "LTE activado en ${originals.size} SIM. Restauración programada."
+                },
+                onComplete = { success, message ->
+                    operationRunning = false
+                    setButtonsEnabled(true)
+                    setStatus(message)
+                    if (success) {
+                        Toast.makeText(this, "4G activado. Se restaurará al terminar el tiempo.", Toast.LENGTH_LONG).show()
+                    }
+                    refreshSessionUi()
+                }
+            )
+        }
+    }
+
+    private fun restoreNow() {
+        if (operationRunning) return
+        if (!SessionStore.isActive(this)) {
+            setStatus("No hay ninguna sesión 4G pendiente de restaurar.")
+            refreshSessionUi()
+            return
+        }
+        ensureShizukuPermission {
+            operationRunning = true
+            setButtonsEnabled(false)
+            setStatus("Restaurando el modo de red guardado…")
+            runShellOperation(
+                work = { shell ->
+                    val restored = NetworkController.restore(shell, SessionStore.slots(this))
+                    if (!restored) throw NetworkController.NetworkException("Android no confirmó la restauración en todas las SIM.")
+                    SessionStore.clear(this)
+                    AlarmScheduler.cancel(this)
+                    "Red restaurada. Se recuperó la configuración anterior."
+                },
+                onComplete = { success, message ->
+                    operationRunning = false
+                    setButtonsEnabled(true)
+                    setStatus(message)
+                    if (success) Toast.makeText(this, "Red restaurada.", Toast.LENGTH_LONG).show()
+                    refreshSessionUi()
+                }
+            )
+        }
+    }
+
+    private fun runShellOperation(
+        work: (INetworkShell) -> String,
+        onComplete: (Boolean, String) -> Unit
+    ) {
+        var completed = false
+        var connection: android.content.ServiceConnection? = null
+        val timeout = Runnable {
+            if (!completed) {
+                completed = true
+                ShizukuRunner.unbind(this, connection)
+                onComplete(false, "No se pudo conectar con el servicio de Shizuku a tiempo.")
+            }
+        }
+        mainHandler.postDelayed(timeout, 45_000L)
+
+        connection = ShizukuRunner.bind(
+            this,
+            onConnected = { shell ->
+                executor.execute {
+                    val result = try {
+                        work(shell)
+                    } catch (e: Exception) {
+                        "ERROR: ${e.message ?: "Error al cambiar la red."}"
+                    }
+                    val success = !result.startsWith("ERROR:")
+                    val userMessage = if (success) result else result.removePrefix("ERROR: ").trim()
+                    mainHandler.post {
+                        if (completed) return@post
+                        completed = true
+                        mainHandler.removeCallbacks(timeout)
+                        ShizukuRunner.unbind(this, connection)
+                        onComplete(success, userMessage)
+                    }
+                }
+            },
+            onDisconnected = {
+                mainHandler.post {
+                    if (completed) return@post
+                    completed = true
+                    mainHandler.removeCallbacks(timeout)
+                    ShizukuRunner.unbind(this, connection)
+                    onComplete(false, ShizukuRunner.readinessError() ?: "Se perdió la conexión con Shizuku.")
+                }
+            }
+        )
+    }
+
+    private fun ensureShizukuPermission(action: () -> Unit) {
+        try {
+            if (!Shizuku.pingBinder()) {
+                AlertDialog.Builder(this)
+                    .setTitle("Shizuku no está iniciado")
+                    .setMessage("Instala Shizuku y pulsa Iniciar mediante depuración inalámbrica. Luego vuelve aquí.")
+                    .setPositiveButton("Abrir Shizuku") { _, _ -> openShizuku() }
+                    .setNegativeButton("Cancelar", null)
+                    .show()
+                return
+            }
+            if (Shizuku.isPreV11()) {
+                setStatus("Actualiza Shizuku a la versión 11 o posterior.")
+                return
+            }
+            if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+                pendingPermissionAction = action
+                Shizuku.requestPermission(SHIZUKU_REQUEST_CODE)
+                return
+            }
+            action()
+        } catch (e: Exception) {
+            setStatus("No se pudo comprobar Shizuku: ${e.message ?: "error"}")
+        }
+    }
+
+    private fun openShizuku() {
+        try {
+            val launch = packageManager.getLaunchIntentForPackage("moe.shizuku.privileged.api")
+            if (launch != null) {
+                startActivity(launch)
+            } else {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://shizuku.rikka.app/download/")))
+            }
+        } catch (_: Exception) {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://shizuku.rikka.app/download/")))
+        }
+    }
+
+    private fun askCustomDuration() {
+        val input = android.widget.EditText(this).apply {
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            hint = "Minutos (5–1440)"
+            setText("90")
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Tiempo personalizado")
+            .setMessage("¿Cuántos minutos quieres mantener LTE?")
+            .setView(input)
+            .setPositiveButton("Aceptar") { _, _ ->
+                val minutes = input.text.toString().toLongOrNull()
+                if (minutes == null || minutes !in 5L..1440L) {
+                    Toast.makeText(this, "Introduce entre 5 y 1440 minutos.", Toast.LENGTH_LONG).show()
+                    durationSpinner.setSelection(2)
+                } else {
+                    selectedDurationMs = minutes * 60_000L
+                    if (!SessionStore.isActive(this)) timerText.text = formatDuration(selectedDurationMs)
+                }
+            }
+            .setNegativeButton("Cancelar") { _, _ -> durationSpinner.setSelection(2) }
+            .show()
+    }
+
+    private fun refreshSessionUi() {
+        val active = SessionStore.isActive(this)
+        if (active) {
+            val remaining = SessionStore.endAt(this) - System.currentTimeMillis()
+            timerText.text = if (remaining > 0) formatDuration(remaining) else "00:00:00"
+            activateButton.visibility = View.GONE
+            restoreButton.visibility = View.VISIBLE
+            durationSpinner.isEnabled = false
+            if (remaining <= 0 && !operationRunning) {
+                statusText.text = "El temporizador terminó. Si Shizuku sigue activo, la red debería restaurarse automáticamente."
+            }
+        } else {
+            timerText.text = formatDuration(selectedDurationMs)
+            activateButton.visibility = View.VISIBLE
+            restoreButton.visibility = View.GONE
+            durationSpinner.isEnabled = true
+        }
+    }
+
+    private fun setButtonsEnabled(enabled: Boolean) {
+        activateButton.isEnabled = enabled
+        restoreButton.isEnabled = enabled
+    }
+
+    private fun setStatus(message: String) {
+        if (::statusText.isInitialized) statusText.text = message
+    }
+
+    private fun askNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 501)
+        }
+    }
+
+    private fun text(value: String, size: Float, color: Int, bold: Boolean): TextView = TextView(this).apply {
+        text = value
+        textSize = size
+        setTextColor(color)
+        if (bold) setTypeface(typeface, Typeface.BOLD)
+    }
+
+    private fun button(label: String, backgroundColor: Int, textColor: Int): Button = Button(this).apply {
+        text = label
+        textSize = 13f
+        isAllCaps = false
+        setTextColor(textColor)
+        typeface = Typeface.DEFAULT_BOLD
+        background = rounded(backgroundColor, dp(14))
+        stateListAnimator = null
+    }
+
+    private fun rounded(color: Int, radius: Int): GradientDrawable = GradientDrawable().apply {
+        setColor(color)
+        cornerRadius = radius.toFloat()
+    }
+
+    private fun marginParams(top: Int = 0, bottom: Int = 0): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(top)
+            bottomMargin = dp(bottom)
+        }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private fun formatDuration(milliseconds: Long): String {
+        val total = (milliseconds.coerceAtLeast(0L) / 1000L)
+        val hours = total / 3600L
+        val minutes = (total % 3600L) / 60L
+        val seconds = total % 60L
+        return String.format(Locale.US, "%02d:%02d:%02d", hours, minutes, seconds)
+    }
+
+    companion object {
+        private const val SHIZUKU_REQUEST_CODE = 4700
+    }
+}

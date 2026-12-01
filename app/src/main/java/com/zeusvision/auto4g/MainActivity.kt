@@ -59,9 +59,14 @@ class MainActivity : Activity() {
         buildInterface()
         refreshSessionUi()
 
-        // If the timer expired while the app was closed, retry the integrated ADB connection.
+        when {
+            LocalDaemonClient.isReady(this) -> setStatus("Servicio privilegiado activo. Ya puedes desconectar el Wi-Fi.")
+            LocalDaemonClient.hasConfig(this) -> setStatus("El servicio local no está activo. Si reiniciaste el teléfono, conecta Wi-Fi temporalmente y pulsa CONFIGURAR / REINICIAR SERVICIO.")
+            else -> setStatus("Primera configuración: empareja el teléfono e inicia el servicio local usando Wi-Fi.")
+        }
+
         if (SessionStore.isActive(this) && SessionStore.endAt(this) <= System.currentTimeMillis()) {
-            setStatus("El tiempo terminó. La restauración necesita que Depuración inalámbrica esté activa.")
+            setStatus("El temporizador terminó. Comprobando el servicio local para restaurar la red…")
         }
     }
 
@@ -169,13 +174,13 @@ class MainActivity : Activity() {
         statusPanel.addView(statusText)
         root.addView(statusPanel, marginParams(bottom = 14))
 
-        pairButton = button("EMPAREJAR ESTE TELÉFONO (PRIMER USO)", Color.rgb(28, 43, 61), Color.rgb(185, 212, 239)).apply {
+        pairButton = button("CONFIGURAR / REINICIAR SERVICIO", Color.rgb(28, 43, 61), Color.rgb(185, 212, 239)).apply {
             setOnClickListener { showPairingInstructions() }
         }
         root.addView(pairButton, marginParams(bottom = 18).apply { height = dp(52) })
 
         root.addView(text(
-            "CONEXIÓN INTEGRADA: no necesitas instalar Shizuku. En Android 11 o posterior debes activar Depuración inalámbrica y emparejar esta app una vez. Android seguirá mostrando su autorización del sistema. Después de reiniciar, la depuración inalámbrica debe seguir activa para poder reconectar.",
+            "SERVICIO LOCAL INTEGRADO: no necesitas instalar Shizuku ni mantener el Wi-Fi conectado. Usa Wi-Fi y Depuración inalámbrica solo para emparejar e iniciar el servicio privilegiado. Después puedes desconectarte del Wi-Fi y controlar LTE desde esta app. Tras reiniciar el teléfono, inicia el servicio otra vez con Wi-Fi; el emparejamiento normalmente queda guardado.",
             11f, Color.rgb(143, 163, 186), false
         ).apply { setPadding(0, 0, 0, dp(9)) })
         root.addView(text(
@@ -198,14 +203,9 @@ class MainActivity : Activity() {
             setStatus("La conexión ADB integrada requiere Android 11 o posterior.")
             return
         }
-        if (!hasNearbyWifiPermission()) {
-            askNearbyWifiPermissionIfNeeded()
-            setStatus("Concede el permiso de dispositivos Wi-Fi cercanos y vuelve a pulsar ACTIVAR 4G.")
-            return
-        }
         operationRunning = true
         setButtonsEnabled(false)
-        setStatus("Conectando con la depuración inalámbrica y leyendo la configuración original de las SIM…")
+        setStatus("Comprobando el servicio privilegiado local y leyendo la configuración original de las SIM…")
         runShellOperation(
             work = { shell ->
                 val originals = NetworkController.readOriginalSlots(shell)
@@ -245,14 +245,9 @@ class MainActivity : Activity() {
             refreshSessionUi()
             return
         }
-        if (!hasNearbyWifiPermission()) {
-            askNearbyWifiPermissionIfNeeded()
-            setStatus("Concede el permiso de dispositivos Wi-Fi cercanos para restaurar la red.")
-            return
-        }
         operationRunning = true
         setButtonsEnabled(false)
-        setStatus("Conectando con ADB y restaurando el modo de red guardado…")
+        setStatus("Conectando con el servicio local y restaurando el modo de red guardado…")
         runShellOperation(
             work = { shell ->
                 val restored = NetworkController.restore(shell, SessionStore.slots(this))
@@ -283,23 +278,33 @@ class MainActivity : Activity() {
                 completed = true
                 task?.cancel(true)
                 AdbRuntime.disconnect(this)
-                onComplete(false, "La conexión ADB tardó demasiado. Comprueba que Depuración inalámbrica esté activa y vuelve a intentarlo.")
+                onComplete(false, "La operación tardó demasiado. Comprueba que el servicio local esté activo.")
             }
         }
         mainHandler.postDelayed(timeout, 45_000L)
 
         task = executor.submit {
             val result = try {
-                if (!AdbRuntime.connect(applicationContext)) {
-                    throw IllegalStateException(
-                        "No se pudo localizar la conexión ADB inalámbrica. Activa Depuración inalámbrica, conecta el teléfono a Wi-Fi y empareja este teléfono con el botón de abajo."
-                    )
+                // Normal operation uses only loopback TCP. Wi-Fi/ADB is needed solely
+                // to (re)start the shell daemon when it is absent, for example after reboot.
+                if (!LocalDaemonClient.isReady(applicationContext)) {
+                    if (!AdbRuntime.connect(applicationContext)) {
+                        throw IllegalStateException(
+                            "El servicio local no está activo. Conecta Wi-Fi, activa Depuración inalámbrica " +
+                                "y pulsa CONFIGURAR / REINICIAR SERVICIO. No necesitas volver a emparejar si Android conserva la autorización."
+                        )
+                    }
+                    try {
+                        AdbRuntime.startLocalDaemon(applicationContext)
+                    } finally {
+                        AdbRuntime.disconnect(applicationContext)
+                    }
                 }
-                work(AdbRuntime.shell(applicationContext))
+                work(LocalDaemonClient.shell(applicationContext))
             } catch (e: Exception) {
-                "ERROR: ${e.message ?: "Error al ejecutar la operación ADB."}"
+                "ERROR: ${e.message ?: "Error al ejecutar la operación privilegiada."}"
             } finally {
-                // Close the ADB channel after each operation; the pairing key remains saved.
+                // The local daemon is deliberately kept alive after every operation.
                 AdbRuntime.disconnect(applicationContext)
             }
             val success = !result.startsWith("ERROR:")
@@ -325,15 +330,14 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this)
             .setTitle("Conexión ADB integrada")
             .setMessage(
-                "No necesitas instalar Shizuku. Para autorizar 4G AUTO OFF:\n\n" +
-                    "1. Activa Depuración inalámbrica y mantén el teléfono conectado a Wi-Fi.\n" +
-                    "2. Entra en Depuración inalámbrica → Vincular dispositivo con código.\n" +
-                    "3. Copia la dirección COMPLETA que aparece en esa ventana, en formato IP:PUERTO (por ejemplo 172.16.0.1:36259), y el código de seis dígitos.\n" +
-                    "4. Regresa aquí e introduce esos datos.\n\n" +
-                    "Importante: usa el IP y puerto de la ventana de vinculación, no el puerto principal que aparece detrás. Para que la ventana no se cierre al cambiar de aplicación, abre Ajustes y 4G AUTO OFF en pantalla dividida."
+                "No necesitas instalar Shizuku. El Wi-Fi solo se utiliza para iniciar el servicio privilegiado local:\n\n" +
+                    "• Primera vez: activa Depuración inalámbrica, pulsa Vincular dispositivo con código e introduce IP:PUERTO y el código de seis dígitos.\n" +
+                    "• La app iniciará un servicio local con permisos ADB. Cuando indique que está activo, ya puedes desconectar el Wi-Fi.\n" +
+                    "• Después de reiniciar el teléfono, el proceso se pierde. Conecta Wi-Fi temporalmente y pulsa INICIAR SERVICIO YA VINCULADO; normalmente no tendrás que introducir otro código.\n\n" +
+                    "El servicio local escucha únicamente en 127.0.0.1 y acepta comandos de red limitados."
             )
             .setPositiveButton("INTRODUCIR CÓDIGO") { _, _ -> showPairingDialog() }
-            .setNeutralButton("ABRIR OPCIONES") { _, _ -> openDeveloperSettings() }
+            .setNeutralButton("INICIAR SERVICIO YA VINCULADO") { _, _ -> startServiceWithSavedPairing() }
             .setNegativeButton("Cancelar", null)
             .show()
     }
@@ -401,10 +405,14 @@ class MainActivity : Activity() {
             val message = try {
                 AdbRuntime.pair(applicationContext, host, port, code)
                 val connected = try { AdbRuntime.connect(applicationContext) } catch (_: Exception) { false }
-                if (connected) {
-                    "Emparejamiento correcto. Ya puedes activar 4G."
-                } else {
-                    "Emparejamiento correcto. Mantén Depuración inalámbrica y Wi-Fi activas; pulsa ACTIVAR 4G para conectar."
+                if (!connected) {
+                    throw IllegalStateException("Emparejamiento guardado, pero no se pudo abrir ADB para iniciar el servicio local.")
+                }
+                try {
+                    AdbRuntime.startLocalDaemon(applicationContext)
+                    "Emparejamiento correcto y servicio privilegiado iniciado. Ya puedes desconectar el Wi-Fi."
+                } finally {
+                    AdbRuntime.disconnect(applicationContext)
                 }
             } catch (e: Exception) {
                 "No se pudo emparejar: ${e.message ?: "revisa el puerto y el código"}"
@@ -414,6 +422,38 @@ class MainActivity : Activity() {
             mainHandler.post {
                 setButtonsEnabled(true)
                 pairButton.isEnabled = true
+                setStatus(message)
+                Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun startServiceWithSavedPairing() {
+        if (operationRunning) return
+        if (LocalDaemonClient.isReady(this)) {
+            setStatus("El servicio privilegiado ya está activo. Puedes desconectar el Wi-Fi.")
+            return
+        }
+        operationRunning = true
+        setButtonsEnabled(false)
+        setStatus("Conectando con la autorización ADB guardada e iniciando el servicio local…")
+        executor.execute {
+            val message = try {
+                if (!AdbRuntime.connect(applicationContext)) {
+                    throw IllegalStateException("No se pudo conectar. Activa Depuración inalámbrica y conecta Wi-Fi temporalmente.")
+                }
+                try {
+                    AdbRuntime.startLocalDaemon(applicationContext)
+                    "Servicio privilegiado iniciado. Ya puedes desconectar el Wi-Fi."
+                } finally {
+                    AdbRuntime.disconnect(applicationContext)
+                }
+            } catch (e: Exception) {
+                "No se pudo iniciar el servicio: ${e.message ?: "error ADB"}"
+            }
+            mainHandler.post {
+                operationRunning = false
+                setButtonsEnabled(true)
                 setStatus(message)
                 Toast.makeText(this, message, Toast.LENGTH_LONG).show()
             }
@@ -452,9 +492,9 @@ class MainActivity : Activity() {
         if (requestCode == 502) {
             setStatus(
                 if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
-                    "Permiso concedido. Ya puedes emparejar o activar 4G."
+                    "Permiso concedido. Ya puedes emparejar e iniciar el servicio local."
                 } else {
-                    "Sin el permiso de dispositivos Wi-Fi cercanos no se puede descubrir el servicio ADB local."
+                    "Sin el permiso de dispositivos Wi-Fi cercanos no se puede emparejar por primera vez."
                 }
             )
         }
@@ -494,7 +534,7 @@ class MainActivity : Activity() {
             restoreButton.visibility = View.VISIBLE
             durationSpinner.isEnabled = false
             if (remaining <= 0 && !operationRunning) {
-                statusText.text = "El temporizador terminó. La app intentará restaurar si Depuración inalámbrica sigue activa."
+                statusText.text = "El temporizador terminó. La app está intentando restaurar mediante el servicio local."
             }
         } else {
             timerText.text = formatDuration(selectedDurationMs)

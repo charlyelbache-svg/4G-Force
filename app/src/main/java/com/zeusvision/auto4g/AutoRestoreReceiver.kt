@@ -3,12 +3,11 @@ package com.zeusvision.auto4g
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import java.util.concurrent.Executors
 
-/** Restores the saved network masks when the timer expires. */
+/** Restores saved network masks through the shell-UID local daemon when the timer expires. */
 class AutoRestoreReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         if (!SessionStore.isActive(context)) return
@@ -22,17 +21,16 @@ class AutoRestoreReceiver : BroadcastReceiver() {
             var restored = false
             var details = ""
             try {
-                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-                    details = "La restauración integrada requiere Android 11 o posterior."
-                } else if (!AdbRuntime.connect(appContext)) {
-                    details = "No se encontró Depuración inalámbrica activa."
-                } else {
-                    val saved = SessionStore.slots(appContext)
-                    restored = NetworkController.restore(AdbRuntime.shell(appContext), saved)
-                    if (!restored) details = "Android no confirmó la restauración de todas las SIM."
-                }
+                val shell = obtainLocalShell(appContext)
+                val saved = SessionStore.slots(appContext)
+                restored = NetworkController.restore(shell, saved)
+                if (!restored) details = "Android no confirmó la restauración de todas las SIM."
             } catch (e: Exception) {
-                details = e.message ?: "No se pudo establecer la conexión ADB."
+                details = e.message ?: "No se pudo acceder al servicio privilegiado local."
+            } finally {
+                // ADB is only opened as a fallback to restart the daemon. The daemon itself
+                // remains running after this connection is closed.
+                AdbRuntime.disconnect(appContext)
             }
 
             main.post {
@@ -45,23 +43,31 @@ class AutoRestoreReceiver : BroadcastReceiver() {
                         "Terminó el temporizador. Se recuperó la configuración de red anterior."
                     )
                 } else {
-                    // Keep the saved masks and active session: the user can restore later
-                    // after enabling Wireless debugging again.
                     AppNotifications.show(
                         appContext,
                         "No se pudo restaurar la red",
-                        "$details Abre 4G AUTO OFF, activa Depuración inalámbrica y pulsa RESTAURAR RED AHORA. La copia original sigue guardada."
+                        "$details La copia original sigue guardada. Si el servicio local se detuvo, conecta Wi-Fi temporalmente, activa Depuración inalámbrica y abre 4G AUTO OFF para iniciar el servicio de nuevo."
                     )
-                }
-                try {
-                    AdbRuntime.disconnect(appContext)
-                } catch (_: Exception) {
-                    // Nothing to close if ADB failed before connecting.
                 }
                 executor.shutdown()
                 pending.finish()
             }
         }
+    }
+
+    private fun obtainLocalShell(context: Context): INetworkShell {
+        if (LocalDaemonClient.isReady(context)) return LocalDaemonClient.shell(context)
+
+        // This fallback is normally needed only after reboot or if Samsung stopped
+        // the detached shell process. It needs Wireless Debugging reachable once.
+        if (!AdbRuntime.connect(context)) {
+            throw IllegalStateException(
+                "El servicio local no está activo y no se pudo reconectar por ADB. " +
+                    "Conecta Wi-Fi y activa Depuración inalámbrica para reiniciarlo."
+            )
+        }
+        AdbRuntime.startLocalDaemon(context)
+        return LocalDaemonClient.shell(context)
     }
 }
 
@@ -75,7 +81,7 @@ class BootReceiver : BroadcastReceiver() {
         AppNotifications.show(
             context,
             "Temporizador 4G pendiente",
-            "Android reinició el teléfono. La restauración automática necesitará que Depuración inalámbrica esté activa. Si no se restaura, abre 4G AUTO OFF y pulsa RESTAURAR RED AHORA."
+            "Android reinició el teléfono y el servicio local se detuvo. Si el Wi-Fi se conecta automáticamente y Depuración inalámbrica sigue activa, 4G AUTO OFF intentará reiniciarlo al vencer el temporizador. Si no, conecta Wi-Fi temporalmente e inicia el servicio para restaurar la red."
         )
     }
 }

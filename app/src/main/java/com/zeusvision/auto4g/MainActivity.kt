@@ -326,11 +326,11 @@ class MainActivity : Activity() {
             .setTitle("Conexión ADB integrada")
             .setMessage(
                 "No necesitas instalar Shizuku. Para autorizar 4G AUTO OFF:\n\n" +
-                    "1. Abre Opciones de desarrollador y activa Depuración inalámbrica.\n" +
-                    "2. Conecta el teléfono a una red Wi-Fi y entra en Depuración inalámbrica → Vincular dispositivo con código.\n" +
-                    "3. Copia el PUERTO de emparejamiento y el código de seis dígitos que muestra Android.\n" +
-                    "4. Regresa aquí e introdúcelos.\n\n" +
-                    "Android autoriza la conexión mediante ese código. 4G AUTO OFF guarda su propia clave ADB en el almacenamiento privado del teléfono; no necesita instalar Shizuku. La depuración inalámbrica y la conexión Wi-Fi deben seguir disponibles cuando venza el temporizador."
+                    "1. Activa Depuración inalámbrica y mantén el teléfono conectado a Wi-Fi.\n" +
+                    "2. Entra en Depuración inalámbrica → Vincular dispositivo con código.\n" +
+                    "3. Copia la dirección COMPLETA que aparece en esa ventana, en formato IP:PUERTO (por ejemplo 172.16.0.1:36259), y el código de seis dígitos.\n" +
+                    "4. Regresa aquí e introduce esos datos.\n\n" +
+                    "Importante: usa el IP y puerto de la ventana de vinculación, no el puerto principal que aparece detrás. Para que la ventana no se cierre al cambiar de aplicación, abre Ajustes y 4G AUTO OFF en pantalla dividida."
             )
             .setPositiveButton("INTRODUCIR CÓDIGO") { _, _ -> showPairingDialog() }
             .setNeutralButton("ABRIR OPCIONES") { _, _ -> openDeveloperSettings() }
@@ -343,9 +343,9 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(22), dp(8), dp(22), dp(4))
         }
-        val portInput = android.widget.EditText(this).apply {
-            inputType = android.text.InputType.TYPE_CLASS_NUMBER
-            hint = "Puerto de emparejamiento"
+        val endpointInput = android.widget.EditText(this).apply {
+            inputType = android.text.InputType.TYPE_CLASS_TEXT
+            hint = "IP:puerto (ej. 172.16.0.1:36259)"
             setSingleLine(true)
         }
         val codeInput = android.widget.EditText(this).apply {
@@ -354,34 +354,41 @@ class MainActivity : Activity() {
             setSingleLine(true)
             filters = arrayOf(android.text.InputFilter.LengthFilter(6))
         }
-        container.addView(portInput, marginParams(bottom = 10).apply { height = dp(52) })
+        container.addView(endpointInput, marginParams(bottom = 10).apply { height = dp(52) })
         container.addView(codeInput, marginParams(bottom = 4).apply { height = dp(52) })
 
         AlertDialog.Builder(this)
             .setTitle("Emparejar con Android")
-            .setMessage("Escribe el puerto y el código de la ventana «Vincular dispositivo con código».")
+            .setMessage("Escribe la dirección completa IP:PUERTO de la ventana «Vincular dispositivo con código» y el código de seis dígitos.")
             .setView(container)
             .setPositiveButton("EMPAREJAR", null)
-            .setNeutralButton("ABRIR AJUSTES") { _, _ -> openDeveloperSettings() }
             .setNegativeButton("Cancelar", null)
             .create().also { dialog ->
                 dialog.setOnShowListener {
                     dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                        val port = portInput.text.toString().toIntOrNull()
+                        val endpoint = endpointInput.text.toString().trim()
+                        val separator = endpoint.lastIndexOf(':')
+                        val host = if (separator > 0) endpoint.substring(0, separator).trim() else ""
+                        val port = if (separator > 0) endpoint.substring(separator + 1).toIntOrNull() else null
+                        val octets = host.split('.')
+                        val validIpv4 = octets.size == 4 && octets.all {
+                            val value = it.toIntOrNull()
+                            value != null && value in 0..255 && it.isNotEmpty()
+                        }
                         val code = codeInput.text.toString().trim()
-                        if (port == null || port !in 1..65535 || !code.matches(Regex("\\d{6}"))) {
-                            Toast.makeText(this, "Comprueba el puerto y el código de seis dígitos.", Toast.LENGTH_LONG).show()
+                        if (!validIpv4 || port == null || port !in 1..65535 || !code.matches(Regex("\\d{6}"))) {
+                            Toast.makeText(this, "Introduce IP:puerto válido y el código de seis dígitos.", Toast.LENGTH_LONG).show()
                             return@setOnClickListener
                         }
                         dialog.dismiss()
-                        pairWithAdb(port, code)
+                        pairWithAdb(host, port, code)
                     }
                 }
                 dialog.show()
             }
     }
 
-    private fun pairWithAdb(port: Int, code: String) {
+    private fun pairWithAdb(host: String, port: Int, code: String) {
         if (!hasNearbyWifiPermission()) {
             askNearbyWifiPermissionIfNeeded()
             setStatus("Concede el permiso de dispositivos Wi-Fi cercanos y vuelve a emparejar.")
@@ -392,7 +399,7 @@ class MainActivity : Activity() {
         setStatus("Emparejando con el servicio ADB de Android…")
         executor.execute {
             val message = try {
-                AdbRuntime.pair(applicationContext, port, code)
+                AdbRuntime.pair(applicationContext, host, port, code)
                 val connected = try { AdbRuntime.connect(applicationContext) } catch (_: Exception) { false }
                 if (connected) {
                     "Emparejamiento correcto. Ya puedes activar 4G."

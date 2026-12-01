@@ -20,10 +20,11 @@ object AdbRuntime {
     private const val DISCOVERY_TIMEOUT_MS = 15_000L
     private const val STREAM_READ_TIMEOUT_MS = 10_000L
 
-    fun pair(context: Context, pairingPort: Int, pairingCode: String) {
+    fun pair(context: Context, pairingHost: String, pairingPort: Int, pairingCode: String) {
         require(Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             "La depuración inalámbrica integrada requiere Android 11 o posterior."
         }
+        require(pairingHost.isNotBlank()) { "La dirección IP de emparejamiento está vacía." }
         require(pairingPort in 1..65535) { "El puerto de emparejamiento no es válido." }
         require(pairingCode.matches(Regex("\\d{6}"))) { "El código debe tener seis dígitos." }
         if (!ADBCompatibility.platformConscryptAccessReady) {
@@ -34,9 +35,12 @@ object AdbRuntime {
         }
         val manager = AppAdbConnectionManager.get(context)
         manager.disconnect()
-        manager.setHostAddress("127.0.0.1")
+        // Samsung displays the address on which its pairing socket is reachable.
+        // Pair directly with that address instead of assuming the ADB service
+        // listens on loopback (127.0.0.1).
+        manager.setHostAddress(pairingHost)
         manager.setTimeout(15, TimeUnit.SECONDS)
-        val paired = manager.pair(pairingPort, pairingCode)
+        val paired = manager.pair(pairingHost, pairingPort, pairingCode)
         if (!paired) throw IOException("Android no confirmó el emparejamiento ADB.")
     }
 

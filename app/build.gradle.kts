@@ -1,10 +1,9 @@
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
-
-import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 android {
     namespace = "com.zeusvision.auto4g"
@@ -14,12 +13,11 @@ android {
         applicationId = "com.zeusvision.auto4g"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0-integrated"
     }
 
     buildFeatures {
-        aidl = true
         buildConfig = true
     }
 
@@ -52,6 +50,11 @@ kotlin {
 
 dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
-    implementation("dev.rikka.shizuku:api:13.1.5")
-    implementation("dev.rikka.shizuku:provider:13.1.5")
+
+    // Embedded ADB client: no separate Shizuku application is required.
+    implementation("com.github.MuntashirAkon:libadb-android:3.1.1")
+    implementation("com.github.MuntashirAkon:sun-security-android:1.1")
+
+    // Required for same-device ADB pairing against Android's platform Conscrypt.
+    implementation("org.lsposed.hiddenapibypass:hiddenapibypass:6.1")
 }

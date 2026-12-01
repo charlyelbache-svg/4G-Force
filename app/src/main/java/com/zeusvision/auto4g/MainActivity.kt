@@ -3,17 +3,16 @@ package com.zeusvision.auto4g
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
-import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -26,7 +25,6 @@ import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.ActivityCompat
-import rikka.shizuku.Shizuku
 import java.util.Locale
 import java.util.concurrent.Executors
 
@@ -39,22 +37,10 @@ class MainActivity : Activity() {
     private lateinit var activateButton: Button
     private lateinit var restoreButton: Button
     private lateinit var durationSpinner: Spinner
+    private lateinit var pairButton: Button
     private var selectedDurationMs = 60L * 60L * 1000L
-    private var pendingPermissionAction: (() -> Unit)? = null
     private var operationRunning = false
 
-    private val permissionListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
-        if (requestCode == SHIZUKU_REQUEST_CODE) {
-            val action = pendingPermissionAction
-            pendingPermissionAction = null
-            if (grantResult == PackageManager.PERMISSION_GRANTED) {
-                action?.invoke()
-            } else {
-                setStatus("No se concedió el permiso de Shizuku.")
-                Toast.makeText(this, "Autoriza 4G AUTO OFF en Shizuku.", Toast.LENGTH_LONG).show()
-            }
-        }
-    }
 
     private val ticker = object : Runnable {
         override fun run() {
@@ -67,15 +53,15 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         window.statusBarColor = Color.rgb(8, 17, 31)
         window.navigationBarColor = Color.rgb(8, 17, 31)
-        Shizuku.addRequestPermissionResultListener(permissionListener)
         AppNotifications.createChannel(this)
         askNotificationPermissionIfNeeded()
+        askNearbyWifiPermissionIfNeeded()
         buildInterface()
         refreshSessionUi()
 
-        // If the timer expired while the app was closed, try restoration when Shizuku is ready.
+        // If the timer expired while the app was closed, retry the integrated ADB connection.
         if (SessionStore.isActive(this) && SessionStore.endAt(this) <= System.currentTimeMillis()) {
-            setStatus("El tiempo terminó. Comprueba Shizuku y pulsa RESTAURAR AHORA.")
+            setStatus("El tiempo terminó. La restauración necesita que Depuración inalámbrica esté activa.")
         }
     }
 
@@ -92,7 +78,6 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
-        Shizuku.removeRequestPermissionResultListener(permissionListener)
         executor.shutdown()
         super.onDestroy()
     }
@@ -178,19 +163,19 @@ class MainActivity : Activity() {
             background = rounded(Color.rgb(16, 30, 48), dp(14))
         }
         statusPanel.addView(text("ESTADO", 10f, Color.rgb(117, 169, 217), true))
-        statusText = text("Preparado. Necesita Shizuku para cambiar la red.", 13f, Color.rgb(224, 233, 243), false).apply {
+        statusText = text("Preparado. Empareja este teléfono una vez mediante Depuración inalámbrica.", 13f, Color.rgb(224, 233, 243), false).apply {
             setPadding(0, dp(5), 0, 0)
         }
         statusPanel.addView(statusText)
         root.addView(statusPanel, marginParams(bottom = 14))
 
-        val shizukuButton = button("CONFIGURAR / ABRIR SHIZUKU", Color.rgb(28, 43, 61), Color.rgb(185, 212, 239)).apply {
-            setOnClickListener { openShizuku() }
+        pairButton = button("EMPAREJAR ESTE TELÉFONO (PRIMER USO)", Color.rgb(28, 43, 61), Color.rgb(185, 212, 239)).apply {
+            setOnClickListener { showPairingInstructions() }
         }
-        root.addView(shizukuButton, marginParams(bottom = 18).apply { height = dp(48) })
+        root.addView(pairButton, marginParams(bottom = 18).apply { height = dp(52) })
 
         root.addView(text(
-            "IMPORTANTE: Shizuku funciona sin root, pero requiere activarlo mediante depuración inalámbrica (Android 11 o superior). Después de reiniciar el teléfono normalmente hay que iniciarlo otra vez.",
+            "CONEXIÓN INTEGRADA: no necesitas instalar Shizuku. En Android 11 o posterior debes activar Depuración inalámbrica y emparejar esta app una vez. Android seguirá mostrando su autorización del sistema. Después de reiniciar, la depuración inalámbrica debe seguir activa para poder reconectar.",
             11f, Color.rgb(143, 163, 186), false
         ).apply { setPadding(0, 0, 0, dp(9)) })
         root.addView(text(
@@ -209,42 +194,48 @@ class MainActivity : Activity() {
             refreshSessionUi()
             return
         }
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-            setStatus("Esta primera versión usa el comando de red disponible principalmente desde Android 12. En versiones anteriores puede no ser compatible.")
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            setStatus("La conexión ADB integrada requiere Android 11 o posterior.")
+            return
         }
-        ensureShizukuPermission {
-            operationRunning = true
-            setButtonsEnabled(false)
-            setStatus("Leyendo la configuración original de las SIM y activando LTE…")
-            runShellOperation(
-                work = { shell ->
-                    val originals = NetworkController.readOriginalSlots(shell)
-                    val endAt = System.currentTimeMillis() + selectedDurationMs
-                    // Persist the backup and alarm BEFORE touching the modem, so a crash
-                    // during activation still leaves enough information to restore the SIM.
-                    SessionStore.save(this, originals, endAt)
-                    try {
-                        AlarmScheduler.schedule(this, endAt)
-                        NetworkController.applyLte(shell, originals)
-                    } catch (e: Exception) {
-                        NetworkController.restore(shell, originals)
-                        SessionStore.clear(this)
-                        AlarmScheduler.cancel(this)
-                        throw e
-                    }
-                    "LTE activado en ${originals.size} SIM. Restauración programada."
-                },
-                onComplete = { success, message ->
-                    operationRunning = false
-                    setButtonsEnabled(true)
-                    setStatus(message)
-                    if (success) {
-                        Toast.makeText(this, "4G activado. Se restaurará al terminar el tiempo.", Toast.LENGTH_LONG).show()
-                    }
-                    refreshSessionUi()
+        if (!hasNearbyWifiPermission()) {
+            askNearbyWifiPermissionIfNeeded()
+            setStatus("Concede el permiso de dispositivos Wi-Fi cercanos y vuelve a pulsar ACTIVAR 4G.")
+            return
+        }
+        operationRunning = true
+        setButtonsEnabled(false)
+        setStatus("Conectando con la depuración inalámbrica y leyendo la configuración original de las SIM…")
+        runShellOperation(
+            work = { shell ->
+                val originals = NetworkController.readOriginalSlots(shell)
+                val endAt = System.currentTimeMillis() + selectedDurationMs
+                // Persist the backup and alarm BEFORE touching the modem, so a crash
+                // during activation still leaves enough information to restore the SIM.
+                SessionStore.save(this, originals, endAt)
+                try {
+                    AlarmScheduler.schedule(this, endAt)
+                    NetworkController.applyLte(shell, originals)
+                } catch (e: Exception) {
+                    NetworkController.restore(shell, originals)
+                    SessionStore.clear(this)
+                    AlarmScheduler.cancel(this)
+                    throw e
                 }
-            )
-        }
+                "LTE activado en ${originals.size} SIM. Restauración programada."
+            },
+            onComplete = { success, message ->
+                operationRunning = false
+                setButtonsEnabled(true)
+                setStatus(message)
+                if (success) {
+                    Toast.makeText(this, "4G activado. Se restaurará al terminar el tiempo.", Toast.LENGTH_LONG).show()
+                } else if (message.contains("emparej", true) || message.contains("conexión ADB", true) || message.contains("No se pudo localizar", true)) {
+                    showPairingInstructions()
+                }
+                refreshSessionUi()
+            }
+        )
     }
 
     private fun restoreNow() {
@@ -254,27 +245,31 @@ class MainActivity : Activity() {
             refreshSessionUi()
             return
         }
-        ensureShizukuPermission {
-            operationRunning = true
-            setButtonsEnabled(false)
-            setStatus("Restaurando el modo de red guardado…")
-            runShellOperation(
-                work = { shell ->
-                    val restored = NetworkController.restore(shell, SessionStore.slots(this))
-                    if (!restored) throw NetworkController.NetworkException("Android no confirmó la restauración en todas las SIM.")
-                    SessionStore.clear(this)
-                    AlarmScheduler.cancel(this)
-                    "Red restaurada. Se recuperó la configuración anterior."
-                },
-                onComplete = { success, message ->
-                    operationRunning = false
-                    setButtonsEnabled(true)
-                    setStatus(message)
-                    if (success) Toast.makeText(this, "Red restaurada.", Toast.LENGTH_LONG).show()
-                    refreshSessionUi()
-                }
-            )
+        if (!hasNearbyWifiPermission()) {
+            askNearbyWifiPermissionIfNeeded()
+            setStatus("Concede el permiso de dispositivos Wi-Fi cercanos para restaurar la red.")
+            return
         }
+        operationRunning = true
+        setButtonsEnabled(false)
+        setStatus("Conectando con ADB y restaurando el modo de red guardado…")
+        runShellOperation(
+            work = { shell ->
+                val restored = NetworkController.restore(shell, SessionStore.slots(this))
+                if (!restored) throw NetworkController.NetworkException("Android no confirmó la restauración en todas las SIM.")
+                SessionStore.clear(this)
+                AlarmScheduler.cancel(this)
+                "Red restaurada. Se recuperó la configuración anterior."
+            },
+            onComplete = { success, message ->
+                operationRunning = false
+                setButtonsEnabled(true)
+                setStatus(message)
+                if (success) Toast.makeText(this, "Red restaurada.", Toast.LENGTH_LONG).show()
+                else if (message.contains("conexión ADB", true) || message.contains("depuración inalámbrica", true)) showPairingInstructions()
+                refreshSessionUi()
+            }
+        )
     }
 
     private fun runShellOperation(
@@ -282,84 +277,179 @@ class MainActivity : Activity() {
         onComplete: (Boolean, String) -> Unit
     ) {
         var completed = false
-        var connection: android.content.ServiceConnection? = null
+        var task: java.util.concurrent.Future<*>? = null
         val timeout = Runnable {
             if (!completed) {
                 completed = true
-                ShizukuRunner.unbind(this, connection)
-                onComplete(false, "No se pudo conectar con el servicio de Shizuku a tiempo.")
+                task?.cancel(true)
+                AdbRuntime.disconnect(this)
+                onComplete(false, "La conexión ADB tardó demasiado. Comprueba que Depuración inalámbrica esté activa y vuelve a intentarlo.")
             }
         }
         mainHandler.postDelayed(timeout, 45_000L)
 
-        connection = ShizukuRunner.bind(
-            this,
-            onConnected = { shell ->
-                executor.execute {
-                    val result = try {
-                        work(shell)
-                    } catch (e: Exception) {
-                        "ERROR: ${e.message ?: "Error al cambiar la red."}"
-                    }
-                    val success = !result.startsWith("ERROR:")
-                    val userMessage = if (success) result else result.removePrefix("ERROR: ").trim()
-                    mainHandler.post {
-                        if (completed) return@post
-                        completed = true
-                        mainHandler.removeCallbacks(timeout)
-                        ShizukuRunner.unbind(this, connection)
-                        onComplete(success, userMessage)
-                    }
+        task = executor.submit {
+            val result = try {
+                if (!AdbRuntime.connect(applicationContext)) {
+                    throw IllegalStateException(
+                        "No se pudo localizar la conexión ADB inalámbrica. Activa Depuración inalámbrica, conecta el teléfono a Wi-Fi y empareja este teléfono con el botón de abajo."
+                    )
                 }
-            },
-            onDisconnected = {
-                mainHandler.post {
-                    if (completed) return@post
-                    completed = true
-                    mainHandler.removeCallbacks(timeout)
-                    ShizukuRunner.unbind(this, connection)
-                    onComplete(false, ShizukuRunner.readinessError() ?: "Se perdió la conexión con Shizuku.")
-                }
+                work(AdbRuntime.shell(applicationContext))
+            } catch (e: Exception) {
+                "ERROR: ${e.message ?: "Error al ejecutar la operación ADB."}"
+            } finally {
+                // Close the ADB channel after each operation; the pairing key remains saved.
+                AdbRuntime.disconnect(applicationContext)
             }
-        )
-    }
-
-    private fun ensureShizukuPermission(action: () -> Unit) {
-        try {
-            if (!Shizuku.pingBinder()) {
-                AlertDialog.Builder(this)
-                    .setTitle("Shizuku no está iniciado")
-                    .setMessage("Instala Shizuku y pulsa Iniciar mediante depuración inalámbrica. Luego vuelve aquí.")
-                    .setPositiveButton("Abrir Shizuku") { _, _ -> openShizuku() }
-                    .setNegativeButton("Cancelar", null)
-                    .show()
-                return
+            val success = !result.startsWith("ERROR:")
+            val userMessage = if (success) result else result.removePrefix("ERROR: ").trim()
+            mainHandler.post {
+                if (completed) return@post
+                completed = true
+                mainHandler.removeCallbacks(timeout)
+                onComplete(success, userMessage)
             }
-            if (Shizuku.isPreV11()) {
-                setStatus("Actualiza Shizuku a la versión 11 o posterior.")
-                return
-            }
-            if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
-                pendingPermissionAction = action
-                Shizuku.requestPermission(SHIZUKU_REQUEST_CODE)
-                return
-            }
-            action()
-        } catch (e: Exception) {
-            setStatus("No se pudo comprobar Shizuku: ${e.message ?: "error"}")
         }
     }
 
-    private fun openShizuku() {
-        try {
-            val launch = packageManager.getLaunchIntentForPackage("moe.shizuku.privileged.api")
-            if (launch != null) {
-                startActivity(launch)
-            } else {
-                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://shizuku.rikka.app/download/")))
+    private fun showPairingInstructions() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            AlertDialog.Builder(this)
+                .setTitle("Android no compatible")
+                .setMessage("La conexión integrada usa Depuración inalámbrica, disponible desde Android 11. En Android 10 o anterior se necesita una conexión ADB externa.")
+                .setPositiveButton("Aceptar", null)
+                .show()
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Conexión ADB integrada")
+            .setMessage(
+                "No necesitas instalar Shizuku. Para autorizar 4G AUTO OFF:\n\n" +
+                    "1. Abre Opciones de desarrollador y activa Depuración inalámbrica.\n" +
+                    "2. Conecta el teléfono a una red Wi-Fi y entra en Depuración inalámbrica → Vincular dispositivo con código.\n" +
+                    "3. Copia el PUERTO de emparejamiento y el código de seis dígitos que muestra Android.\n" +
+                    "4. Regresa aquí e introdúcelos.\n\n" +
+                    "Android autoriza la conexión mediante ese código. 4G AUTO OFF guarda su propia clave ADB en el almacenamiento privado del teléfono; no necesita instalar Shizuku. La depuración inalámbrica y la conexión Wi-Fi deben seguir disponibles cuando venza el temporizador."
+            )
+            .setPositiveButton("INTRODUCIR CÓDIGO") { _, _ -> showPairingDialog() }
+            .setNeutralButton("ABRIR OPCIONES") { _, _ -> openDeveloperSettings() }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun showPairingDialog() {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(22), dp(8), dp(22), dp(4))
+        }
+        val portInput = android.widget.EditText(this).apply {
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            hint = "Puerto de emparejamiento"
+            setSingleLine(true)
+        }
+        val codeInput = android.widget.EditText(this).apply {
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            hint = "Código de seis dígitos"
+            setSingleLine(true)
+            filters = arrayOf(android.text.InputFilter.LengthFilter(6))
+        }
+        container.addView(portInput, marginParams(bottom = 10).apply { height = dp(52) })
+        container.addView(codeInput, marginParams(bottom = 4).apply { height = dp(52) })
+
+        AlertDialog.Builder(this)
+            .setTitle("Emparejar con Android")
+            .setMessage("Escribe el puerto y el código de la ventana «Vincular dispositivo con código».")
+            .setView(container)
+            .setPositiveButton("EMPAREJAR", null)
+            .setNeutralButton("ABRIR AJUSTES") { _, _ -> openDeveloperSettings() }
+            .setNegativeButton("Cancelar", null)
+            .create().also { dialog ->
+                dialog.setOnShowListener {
+                    dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                        val port = portInput.text.toString().toIntOrNull()
+                        val code = codeInput.text.toString().trim()
+                        if (port == null || port !in 1..65535 || !code.matches(Regex("\\d{6}"))) {
+                            Toast.makeText(this, "Comprueba el puerto y el código de seis dígitos.", Toast.LENGTH_LONG).show()
+                            return@setOnClickListener
+                        }
+                        dialog.dismiss()
+                        pairWithAdb(port, code)
+                    }
+                }
+                dialog.show()
             }
+    }
+
+    private fun pairWithAdb(port: Int, code: String) {
+        if (!hasNearbyWifiPermission()) {
+            askNearbyWifiPermissionIfNeeded()
+            setStatus("Concede el permiso de dispositivos Wi-Fi cercanos y vuelve a emparejar.")
+            return
+        }
+        setButtonsEnabled(false)
+        pairButton.isEnabled = false
+        setStatus("Emparejando con el servicio ADB de Android…")
+        executor.execute {
+            val message = try {
+                AdbRuntime.pair(applicationContext, port, code)
+                val connected = try { AdbRuntime.connect(applicationContext) } catch (_: Exception) { false }
+                if (connected) {
+                    "Emparejamiento correcto. Ya puedes activar 4G."
+                } else {
+                    "Emparejamiento correcto. Mantén Depuración inalámbrica y Wi-Fi activas; pulsa ACTIVAR 4G para conectar."
+                }
+            } catch (e: Exception) {
+                "No se pudo emparejar: ${e.message ?: "revisa el puerto y el código"}"
+            } finally {
+                AdbRuntime.disconnect(applicationContext)
+            }
+            mainHandler.post {
+                setButtonsEnabled(true)
+                pairButton.isEnabled = true
+                setStatus(message)
+                Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun openDeveloperSettings() {
+        try {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
         } catch (_: Exception) {
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://shizuku.rikka.app/download/")))
+            startActivity(Intent(Settings.ACTION_SETTINGS))
+        }
+    }
+
+    private fun hasNearbyWifiPermission(): Boolean {
+        return Build.VERSION.SDK_INT < 33 ||
+            checkSelfPermission("android.permission.NEARBY_WIFI_DEVICES") == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun askNearbyWifiPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= 33 && !hasNearbyWifiPermission()) {
+            ActivityCompat.requestPermissions(
+                this,
+                arrayOf("android.permission.NEARBY_WIFI_DEVICES"),
+                502
+            )
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 502) {
+            setStatus(
+                if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+                    "Permiso concedido. Ya puedes emparejar o activar 4G."
+                } else {
+                    "Sin el permiso de dispositivos Wi-Fi cercanos no se puede descubrir el servicio ADB local."
+                }
+            )
         }
     }
 
@@ -397,7 +487,7 @@ class MainActivity : Activity() {
             restoreButton.visibility = View.VISIBLE
             durationSpinner.isEnabled = false
             if (remaining <= 0 && !operationRunning) {
-                statusText.text = "El temporizador terminó. Si Shizuku sigue activo, la red debería restaurarse automáticamente."
+                statusText.text = "El temporizador terminó. La app intentará restaurar si Depuración inalámbrica sigue activa."
             }
         } else {
             timerText.text = formatDuration(selectedDurationMs)
@@ -410,6 +500,7 @@ class MainActivity : Activity() {
     private fun setButtonsEnabled(enabled: Boolean) {
         activateButton.isEnabled = enabled
         restoreButton.isEnabled = enabled
+        if (::pairButton.isInitialized) pairButton.isEnabled = enabled
     }
 
     private fun setStatus(message: String) {
@@ -462,7 +553,4 @@ class MainActivity : Activity() {
         return String.format(Locale.US, "%02d:%02d:%02d", hours, minutes, seconds)
     }
 
-    companion object {
-        private const val SHIZUKU_REQUEST_CODE = 4700
-    }
 }

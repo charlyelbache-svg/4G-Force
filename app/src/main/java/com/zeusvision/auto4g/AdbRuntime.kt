@@ -91,12 +91,22 @@ object AdbRuntime {
         val tokenBytes = ByteArray(32).also(random::nextBytes)
         val token = tokenBytes.joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
 
+        // The debug build uses applicationIdSuffix = ".debug". Resolve the exact
+        // installed package at runtime instead of hard-coding the release ID.
+        val packageName = context.applicationContext.packageName
+        require(packageName.matches(Regex("[A-Za-z0-9_.]+"))) {
+            "El identificador instalado de la aplicación no es válido."
+        }
+
         val dollar = "${'$'}"
         val startupCommand = """
-            APK_PATH=${dollar}(/system/bin/pm path com.zeusvision.auto4g 2>/dev/null | /system/bin/toybox head -n 1 | /system/bin/toybox sed 's/^package://')
-            if [ -z "${dollar}APK_PATH" ]; then echo APK_NOT_FOUND; exit 21; fi
-            /system/bin/toybox nohup /system/bin/sh -c 'CLASSPATH="${dollar}1" exec /system/bin/app_process /system/bin --nice-name=4g-auto-offd $DAEMON_CLASS "${dollar}2" "${dollar}3"' 4g-auto-offd "${dollar}APK_PATH" "$port" "$token" </dev/null >/dev/null 2>&1 &
-            echo DAEMON_START_REQUESTED
+            APK_PATH=${dollar}(/system/bin/pm path '$packageName' 2>/dev/null | /system/bin/toybox head -n 1 | /system/bin/toybox sed 's/^package://')
+            if [ -z "${dollar}APK_PATH" ]; then
+                echo APK_NOT_FOUND:$packageName
+            else
+                /system/bin/toybox nohup /system/bin/sh -c 'CLASSPATH="${dollar}1" exec /system/bin/app_process /system/bin --nice-name=4g-auto-offd $DAEMON_CLASS "${dollar}2" "${dollar}3"' 4g-auto-offd "${dollar}APK_PATH" "$port" "$token" </dev/null >/dev/null 2>&1 &
+                echo DAEMON_START_REQUESTED
+            fi
         """.trimIndent()
 
         val launchResult = executeRaw(manager, startupCommand)

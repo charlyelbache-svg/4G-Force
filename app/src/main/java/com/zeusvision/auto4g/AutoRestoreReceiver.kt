@@ -7,36 +7,50 @@ import android.os.Handler
 import android.os.Looper
 import java.util.concurrent.Executors
 
-/** Restores saved network masks through the shell-UID local daemon when the timer expires. */
+/** AlarmManager backup path. It never reconnects ADB or requires Wi-Fi at expiry. */
 class AutoRestoreReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         if (!SessionStore.isActive(context)) return
 
         val appContext = context.applicationContext
         val pending = goAsync()
-        val main = Handler(Looper.getMainLooper())
         val executor = Executors.newSingleThreadExecutor()
+        val main = Handler(Looper.getMainLooper())
 
         executor.execute {
             var restored = false
-            var details = ""
+            var details = "El servicio privilegiado local no está disponible."
             try {
-                val shell = obtainLocalShell(appContext)
-                val saved = SessionStore.slots(appContext)
-                restored = NetworkController.restore(shell, saved)
-                if (!restored) details = "Android no confirmó la restauración de todas las SIM."
+                // The foreground watchdog and daemon timer may be waking at the same instant.
+                // Give the local loopback service a few seconds before deciding it is absent.
+                var serviceReady = false
+                repeat(6) {
+                    if (!serviceReady) {
+                        serviceReady = LocalDaemonClient.isReady(appContext)
+                        if (!serviceReady) Thread.sleep(500L)
+                    }
+                }
+
+                if (serviceReady) {
+                    val timerState = LocalDaemonClient.timerStatus(appContext)
+                    restored = timerState == "RESTORED" || NetworkController.restore(
+                        LocalDaemonClient.shell(appContext),
+                        SessionStore.slots(appContext)
+                    )
+                    if (!restored) details = "Android no confirmó la restauración de todas las SIM."
+                } else {
+                    details = "El servicio local no responde. La copia original sigue guardada; no se intentará reconectar por Wi-Fi."
+                }
             } catch (e: Exception) {
-                details = e.message ?: "No se pudo acceder al servicio privilegiado local."
-            } finally {
-                // ADB is only opened as a fallback to restart the daemon. The daemon itself
-                // remains running after this connection is closed.
-                AdbRuntime.disconnect(appContext)
+                details = e.message ?: details
             }
 
             main.post {
                 if (restored) {
+                    LocalDaemonClient.cancelRestore(appContext)
                     SessionStore.clear(appContext)
                     AlarmScheduler.cancel(appContext)
+                    TimerGuardService.stop(appContext)
                     AppNotifications.show(
                         appContext,
                         "Red restaurada",
@@ -46,7 +60,7 @@ class AutoRestoreReceiver : BroadcastReceiver() {
                     AppNotifications.show(
                         appContext,
                         "No se pudo restaurar la red",
-                        "$details La copia original sigue guardada. Si el servicio local se detuvo, conecta Wi-Fi temporalmente, activa Depuración inalámbrica y abre 4G AUTO OFF para iniciar el servicio de nuevo."
+                        "$details La copia original sigue guardada. Abre 4G AUTO OFF para reintentar; no se necesita Wi-Fi si el servicio local continúa activo."
                     )
                 }
                 executor.shutdown()
@@ -54,24 +68,9 @@ class AutoRestoreReceiver : BroadcastReceiver() {
             }
         }
     }
-
-    private fun obtainLocalShell(context: Context): INetworkShell {
-        if (LocalDaemonClient.isReady(context)) return LocalDaemonClient.shell(context)
-
-        // This fallback is normally needed only after reboot or if Samsung stopped
-        // the detached shell process. It needs Wireless Debugging reachable once.
-        if (!AdbRuntime.connect(context)) {
-            throw IllegalStateException(
-                "El servicio local no está activo y no se pudo reconectar por ADB. " +
-                    "Conecta Wi-Fi y activa Depuración inalámbrica para reiniciarlo."
-            )
-        }
-        AdbRuntime.startLocalDaemon(context)
-        return LocalDaemonClient.shell(context)
-    }
 }
 
-/** Recreates the pending timer after Android clears alarms during a reboot. */
+/** Recreates the app-side backup alarm after Android clears alarms during a reboot. */
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         if (!SessionStore.isActive(context)) return
@@ -81,7 +80,7 @@ class BootReceiver : BroadcastReceiver() {
         AppNotifications.show(
             context,
             "Temporizador 4G pendiente",
-            "Android reinició el teléfono y el servicio local se detuvo. Si el Wi-Fi se conecta automáticamente y Depuración inalámbrica sigue activa, 4G AUTO OFF intentará reiniciarlo al vencer el temporizador. Si no, conecta Wi-Fi temporalmente e inicia el servicio para restaurar la red."
+            "Android reinició el teléfono y el servicio privilegiado local se detuvo. Para restaurar la red, inicia otra vez el servicio con depuración inalámbrica. El emparejamiento normalmente queda guardado."
         )
     }
 }

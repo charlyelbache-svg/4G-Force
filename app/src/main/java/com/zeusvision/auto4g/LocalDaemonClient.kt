@@ -49,6 +49,38 @@ object LocalDaemonClient {
         clear(context)
     }
 
+    /** Schedules restoration inside the shell-UID daemon as an independent backup timer. */
+    fun scheduleRestore(
+        context: Context,
+        slots: List<NetworkController.SavedSlot>,
+        endAtMillis: Long
+    ) {
+        require(slots.isNotEmpty()) { "No hay SIM guardadas para restaurar." }
+        require(endAtMillis > System.currentTimeMillis()) { "La hora de restauración ya venció." }
+        val encodedSlots = slots.joinToString(",") { saved ->
+            require(saved.slot in 0..3 && saved.mask.matches(Regex("[01]{1,64}"))) {
+                "La copia de seguridad de la red contiene datos no válidos."
+            }
+            "${saved.slot}:${saved.mask}"
+        }
+        val result = request(context, "__SCHEDULE_RESTORE__|$endAtMillis|$encodedSlots")
+        if (!result.startsWith("EXIT=0\nSCHEDULED")) {
+            throw IllegalStateException("El servicio no pudo programar la restauración: ${result.take(220)}")
+        }
+    }
+
+    fun cancelRestore(context: Context): Boolean {
+        if (!hasConfig(context)) return false
+        return request(context, "__CANCEL_RESTORE__").startsWith("EXIT=0\nCANCELLED")
+    }
+
+    fun timerStatus(context: Context): String? {
+        if (!hasConfig(context)) return null
+        val result = request(context, "__TIMER_STATUS__")
+        if (!result.startsWith("EXIT=0\nSTATUS=")) return null
+        return result.substringAfter("STATUS=").trim().substringBefore('\n')
+    }
+
     private fun request(context: Context, command: String): String {
         val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val port = prefs.getInt(KEY_PORT, -1)

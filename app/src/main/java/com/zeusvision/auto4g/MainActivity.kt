@@ -58,6 +58,14 @@ class MainActivity : Activity() {
         askNearbyWifiPermissionIfNeeded()
         buildInterface()
         refreshSessionUi()
+        if (SessionStore.isActive(this)) {
+            try {
+                // Reattach the visible watchdog if Android previously reclaimed the app process.
+                TimerGuardService.start(this)
+            } catch (e: Exception) {
+                setStatus("Hay una restauración pendiente, pero Android no permitió iniciar el supervisor: ${e.message ?: "error del servicio"}")
+            }
+        }
 
         when {
             LocalDaemonClient.isReady(this) -> setStatus("Servicio privilegiado activo. Ya puedes desconectar el Wi-Fi.")
@@ -215,8 +223,14 @@ class MainActivity : Activity() {
                 SessionStore.save(this, originals, endAt)
                 try {
                     AlarmScheduler.schedule(this, endAt)
+                    // Two independent timers: one inside the shell daemon and one supervised
+                    // by this app's foreground service. Neither needs Wi-Fi after startup.
+                    LocalDaemonClient.scheduleRestore(applicationContext, originals, endAt)
+                    TimerGuardService.start(applicationContext)
                     NetworkController.applyLte(shell, originals)
                 } catch (e: Exception) {
+                    LocalDaemonClient.cancelRestore(applicationContext)
+                    TimerGuardService.stop(applicationContext)
                     NetworkController.restore(shell, originals)
                     SessionStore.clear(this)
                     AlarmScheduler.cancel(this)
@@ -252,8 +266,10 @@ class MainActivity : Activity() {
             work = { shell ->
                 val restored = NetworkController.restore(shell, SessionStore.slots(this))
                 if (!restored) throw NetworkController.NetworkException("Android no confirmó la restauración en todas las SIM.")
+                LocalDaemonClient.cancelRestore(applicationContext)
                 SessionStore.clear(this)
                 AlarmScheduler.cancel(this)
+                TimerGuardService.stop(applicationContext)
                 "Red restaurada. Se recuperó la configuración anterior."
             },
             onComplete = { success, message ->

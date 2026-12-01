@@ -1,6 +1,5 @@
 package com.zeusvision.auto4g;
 
-
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
@@ -12,21 +11,34 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
 
 /**
- * Small, loopback-only command broker. It is launched by app_process through ADB,
- * so its Linux UID is Android's shell UID (2000). It remains independent from Wi-Fi.
+ * Loopback-only command broker running as Android shell UID (2000).
+ * The timer is held inside this process so expiry does not require Wi-Fi or an ADB reconnect.
  */
 public final class ShellDaemonMain {
     private static final Pattern TOKEN_PATTERN = Pattern.compile("[0-9a-f]{64}");
+    private static final Pattern MASK_PATTERN = Pattern.compile("[01]{1,64}");
     private static final Pattern GET_PATTERN = Pattern.compile(
             "^cmd phone get-allowed-network-types-for-users -s [0-3]$");
     private static final Pattern SET_PATTERN = Pattern.compile(
             "^cmd phone set-allowed-network-types-for-users -s [0-3] [01]{1,64}$");
     private static final int MAX_OUTPUT_BYTES = 16 * 1024;
     private static final long COMMAND_TIMEOUT_SECONDS = 10L;
+    private static final Object COMMAND_LOCK = new Object();
+    private static final ScheduledExecutorService TIMER = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread thread = new Thread(r, "4g-auto-off-restore-timer");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private static final AtomicReference<String> TIMER_STATUS = new AtomicReference<>("NONE");
+    private static volatile ScheduledFuture<?> pendingRestore;
 
     private ShellDaemonMain() { }
 
@@ -54,8 +66,11 @@ public final class ShellDaemonMain {
                 }
             }
         } catch (Exception ignored) {
-            // A failed bind or a platform shutdown ends this daemon. The app reports it
-            // as unavailable and can start it again when Wireless Debugging is reachable.
+            // The app reports the daemon as unavailable if Android terminates this process.
+        } finally {
+            ScheduledFuture<?> scheduled = pendingRestore;
+            if (scheduled != null) scheduled.cancel(false);
+            TIMER.shutdownNow();
         }
     }
 
@@ -74,24 +89,97 @@ public final class ShellDaemonMain {
             }
 
             String command = input.readUTF();
+            String response;
             if ("__PING__".equals(command)) {
-                output.writeUTF("EXIT=0\nREADY uid=" + android.os.Process.myUid());
-                output.flush();
-                return true;
-            }
-            if ("__SHUTDOWN__".equals(command)) {
-                output.writeUTF("EXIT=0\nSTOPPING");
+                response = "EXIT=0\nREADY uid=" + android.os.Process.myUid();
+            } else if ("__SHUTDOWN__".equals(command)) {
+                ScheduledFuture<?> scheduled = pendingRestore;
+                if (scheduled != null) scheduled.cancel(false);
+                response = "EXIT=0\nSTOPPING";
+                output.writeUTF(response);
                 output.flush();
                 return false;
+            } else if ("__TIMER_STATUS__".equals(command)) {
+                response = "EXIT=0\nSTATUS=" + TIMER_STATUS.get();
+            } else if ("__CANCEL_RESTORE__".equals(command)) {
+                ScheduledFuture<?> scheduled = pendingRestore;
+                if (scheduled != null) scheduled.cancel(false);
+                pendingRestore = null;
+                TIMER_STATUS.set("CANCELLED");
+                response = "EXIT=0\nCANCELLED";
+            } else if (command.startsWith("__SCHEDULE_RESTORE__|")) {
+                response = scheduleRestore(command);
+            } else {
+                String result;
+                synchronized (COMMAND_LOCK) {
+                    result = executeAllowedCommand(command);
+                }
+                response = result;
             }
 
-            String result = executeAllowedCommand(command);
-            output.writeUTF(result);
+            output.writeUTF(response);
             output.flush();
             return true;
         } catch (Exception e) {
             return true;
         }
+    }
+
+    private static String scheduleRestore(String command) {
+        String[] fields = command.split("\\|", -1);
+        if (fields.length != 3 || !"__SCHEDULE_RESTORE__".equals(fields[0])) {
+            return "EXIT=126\nFormato de temporizador no válido.";
+        }
+        final long endAt;
+        try {
+            endAt = Long.parseLong(fields[1]);
+        } catch (NumberFormatException e) {
+            return "EXIT=126\nFecha de restauración no válida.";
+        }
+        if (endAt <= 0L || endAt > System.currentTimeMillis() + TimeUnit.DAYS.toMillis(2)) {
+            return "EXIT=126\nLa fecha del temporizador está fuera del intervalo permitido.";
+        }
+
+        List<RestoreSlot> slots = new ArrayList<>();
+        for (String item : fields[2].split(",", -1)) {
+            String[] pair = item.split(":", -1);
+            if (pair.length != 2 || !pair[0].matches("[0-3]") || !MASK_PATTERN.matcher(pair[1]).matches()) {
+                return "EXIT=126\nLa copia de seguridad contiene una SIM o máscara no válida.";
+            }
+            slots.add(new RestoreSlot(Integer.parseInt(pair[0]), pair[1]));
+        }
+        if (slots.isEmpty() || slots.size() > 4) return "EXIT=126\nNo hay SIM válidas para restaurar.";
+
+        ScheduledFuture<?> previous = pendingRestore;
+        if (previous != null) previous.cancel(false);
+        TIMER_STATUS.set("PENDING");
+        long delay = Math.max(0L, endAt - System.currentTimeMillis());
+        pendingRestore = TIMER.schedule(() -> restoreSavedSlots(slots), delay, TimeUnit.MILLISECONDS);
+        return "EXIT=0\nSCHEDULED endAt=" + endAt;
+    }
+
+    private static void restoreSavedSlots(List<RestoreSlot> slots) {
+        boolean allRestored = true;
+        synchronized (COMMAND_LOCK) {
+            for (RestoreSlot slot : slots) {
+                String command = "cmd phone set-allowed-network-types-for-users -s " + slot.slot + " " + slot.mask;
+                String result = executeAllowedCommand(command);
+                if (!commandSucceeded(result)) allRestored = false;
+            }
+        }
+        TIMER_STATUS.set(allRestored ? "RESTORED" : "FAILED");
+    }
+
+    private static boolean commandSucceeded(String result) {
+        if (result == null || !result.startsWith("EXIT=0\n")) return false;
+        String body = result.substring(result.indexOf('\n') + 1).trim();
+        return body.isEmpty() || body.toLowerCase().contains("completed") || "true".equalsIgnoreCase(body);
+    }
+
+    private static final class RestoreSlot {
+        final int slot;
+        final String mask;
+        RestoreSlot(int slot, String mask) { this.slot = slot; this.mask = mask; }
     }
 
     private static String executeAllowedCommand(String command) {

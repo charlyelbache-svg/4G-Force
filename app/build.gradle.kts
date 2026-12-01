@@ -13,8 +13,8 @@ android {
         applicationId = "com.zeusvision.auto4g"
         minSdk = 26
         targetSdk = 36
-        versionCode = 2
-        versionName = "1.1.0-integrated"
+        versionCode = 3
+        versionName = "1.1.1-ip-pair"
     }
 
     buildFeatures {

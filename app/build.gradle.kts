@@ -13,8 +13,8 @@ android {
         applicationId = "com.zeusvision.auto4g"
         minSdk = 26
         targetSdk = 36
-        versionCode = 5
-        versionName = "1.2.1-local-daemon-fix"
+        versionCode = 6
+        versionName = "1.3.0-timer-guard"
     }
 
     buildFeatures {
